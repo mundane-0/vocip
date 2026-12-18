@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""VocIP - monitor voice connections for Yapfast, Discord, and alternative clients."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+APP_NAME = "VocIP"
+APP_VERSION = "0.1.0"
+AUTO_REFRESH_MS = 2000
+MAX_HISTORY = 500
+
+# Discord voice uses these UDP ranges. Yapfast and compatible clients use the
+# same voice backend, so the same ranges apply to all supported clients.
+VOICE_PORT_RANGES = ((19294, 19344), (50000, 65535))
+
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
+    "vocip",
+)
+HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
+
+# Specific clients first, generic Discord last. Vencord and BetterDiscord are
+# mods loaded into Discord, so they normally appear as Discord here.
+CLIENTS = (
+    {"id": "yapfast", "name": "Yapfast", "patterns": ("yapfast",)},
+    {"id": "vesktop", "name": "Vesktop", "patterns": ("vesktop",)},
+    {"id": "equicord", "name": "Equicord", "patterns": ("equicord",)},
+    {"id": "legcord", "name": "Legcord", "patterns": ("legcord",)},
+    {"id": "armcord", "name": "ArmCord", "patterns": ("armcord",)},
+    {"id": "webcord", "name": "WebCord", "patterns": ("webcord",)},
+    {"id": "goofcord", "name": "GoofCord", "patterns": ("goofcord",)},
+    {"id": "abaddon", "name": "Abaddon", "patterns": ("abaddon",)},
+    {"id": "ripcord", "name": "Ripcord", "patterns": ("ripcord",)},
+    {"id": "vencord", "name": "Vencord", "patterns": ("vencord",)},
+    {"id": "betterdiscord", "name": "BetterDiscord", "patterns": ("betterdiscord",)},
+    {"id": "discord", "name": "Discord", "patterns": ("discord",)},
+)
+
+
+# ---------------------------------------------------------------------------
+# Voice connection detection
+# ---------------------------------------------------------------------------
+def _read_process(pid):
+    """Return (argv0, executable path) for a process, or (None, None)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            argv0 = handle.read().split(b"\0", 1)[0]
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None, None
+    return argv0.decode("utf-8", "ignore"), exe
+
+
+def client_processes():
+    """Return {pid: client} for every supported client process that is running."""
+    found = {}
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me:
+            continue
+        argv0, exe = _read_process(pid)
+        if not argv0 or not exe:
+            continue
+        if "python" in exe.lower():
+            continue
+        # Only match the executable path and argv[0], not every argument, so
+        # shells, editors, or tools that merely mention a client are ignored.
+        haystack = f"{exe} {argv0}".lower()
+        for client in CLIENTS:
+            if any(pattern in haystack for pattern in client["patterns"]):
+                found[pid] = client
+                break
+    return found
+
+
+def split_addr(addr):
+    """Split 'ip:port' or '[ipv6]:port' into (ip, port)."""
+    addr = addr.split("%", 1)[0]
+    if addr.startswith("["):
+        host, _, port = addr.rpartition("]:")
+        return host.lstrip("["), port
+    host, sep, port = addr.rpartition(":")
+    if not sep:
+        return addr, ""
+    return host, port
+
+
+def format_addr(ip, port):
+    """Format an IP and port for display and storage."""
+    if ":" in ip and not ip.startswith("["):
+        return f"[{ip}]:{port}"
+    return f"{ip}:{port}"
+
+
+def is_voice_port(port):
+    """Return True when the UDP port belongs to a known Discord voice range."""
+    try:
+        value = int(port)
+    except (TypeError, ValueError):
+        return False
+    return any(low <= value <= high for low, high in VOICE_PORT_RANGES)
+
+
+def detect_voice():
+    """Return active voice connections and the clients that are running."""
+    processes = client_processes()
+    clients = []
+    seen_clients = set()
+    for client in processes.values():
+        if client["id"] not in seen_clients:
+            seen_clients.add(client["id"])
+            clients.append({"id": client["id"], "name": client["name"]})
+    clients.sort(key=lambda item: item["name"].lower())
+
+    if not processes:
+        return {"error": "no_client", "pids": [], "clients": []}
+
+    try:
+        result = subprocess.run(
+            ["ss", "-H", "-unap"], capture_output=True, text=True, timeout=3
+        )
+        output = result.stdout
+    except Exception as exc:  # pragma: no cover
+        return {
+            "error": f"ss: {exc}",
+            "pids": sorted(processes),
+            "clients": clients,
+        }
+
+    connections = []
+    seen = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        state, local, remote = parts[0], parts[3], parts[4]
+        if state != "ESTAB":
+            continue
+        if remote.endswith(":*") or remote in ("*:*", "0.0.0.0:*", "[::]:*"):
+            continue
+        match = re.search(r"pid=(\d+)", line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        client = processes.get(pid)
+        if client is None:
+            continue
+        local_ip, local_port = split_addr(local)
+        remote_ip, remote_port = split_addr(remote)
+        if not remote_port or remote_port == "*":
+            continue
+        if not is_voice_port(remote_port):
+            continue
+        address = format_addr(remote_ip, remote_port)
+        key = (client["id"], address)
+        if key in seen:
+            continue
+        seen.add(key)
+        connections.append(
+            {
+                "pid": pid,
+                "client": client["name"],
+                "client_id": client["id"],
+                "local_ip": local_ip,
+                "local_port": local_port,
+                "remote_ip": remote_ip,
+                "remote_port": remote_port,
+                "address": address,
+            }
+        )
+
+    if not connections:
+        return {
+            "error": "no_voice",
+            "pids": sorted(processes),
+            "clients": clients,
+        }
+    connections.sort(key=lambda item: (item["client"].lower(), item["address"]))
+    return {
+        "connections": connections,
+        "pids": sorted(processes),
+        "clients": clients,
+    }
+
+
+# ---------------------------------------------------------------------------
+# History
+# ---------------------------------------------------------------------------
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+
+    changed = False
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        if "client" not in entry:
+            entry["client"] = "Yapfast"
+            changed = True
+        if "client_id" not in entry:
+            entry["client_id"] = "yapfast"
+            changed = True
+    if changed:
+        save_history(data)
+    return data
+
+
+def save_history(history):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        trimmed = history[-MAX_HISTORY:]
+        tmp = HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(trimmed, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, HISTORY_FILE)
+    except OSError:
+        pass
+
+
+class HistoryTracker:
+    """Keep the connection history up to date."""
+
+    def __init__(self):
+        self.history = load_history()
+        self.open = {}
+        for entry in self.history:
+            if entry.get("ended") is None:
+                self.open[self._key(entry)] = entry
+
+    @staticmethod
+    def _key(entry):
+        return (entry.get("client_id") or "yapfast", entry.get("address", ""))
+
+    def update(self, connections, now):
+        current = {}
+        for connection in connections or []:
+            key = (
+                connection.get("client_id") or "yapfast",
+                connection.get("address", ""),
+            )
+            current[key] = connection
+
+        changed = False
+        for key, connection in current.items():
+            entry = self.open.get(key)
+            if entry is None:
+                entry = {
+                    "address": connection.get("address", ""),
+                    "client": connection.get("client", "Yapfast"),
+                    "client_id": connection.get("client_id", "yapfast"),
+                    "pid": connection.get("pid"),
+                    "local_port": connection.get("local_port"),
+                    "started": now,
+                    "last_seen": now,
+                    "ended": None,
+                }
+                self.open[key] = entry
+                self.history.append(entry)
+                changed = True
+            else:
+                entry["last_seen"] = now
+                if entry.get("pid") != connection.get("pid"):
+                    entry["pid"] = connection.get("pid")
+                entry["client"] = connection.get(
+                    "client", entry.get("client", "Yapfast")
+                )
+                entry["client_id"] = connection.get(
+                    "client_id", entry.get("client_id", "yapfast")
+                )
+
+        for key in list(self.open):
+            if key not in current:
+                entry = self.open.pop(key)
+                entry["ended"] = entry.get("last_seen") or now
+                changed = True
+
+        if changed:
+            save_history(self.history)
+        return changed
+
+    def clear(self):
+        self.history.clear()
+        self.open.clear()
+        save_history(self.history)
+
+    def save(self):
+        save_history(self.history)
+
+
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
+def fmt_duration(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, secs = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours:02d}h"
+
+
+def fmt_clock(timestamp):
+    return time.strftime("%H:%M:%S", time.localtime(timestamp))
+
+
+def fmt_day(timestamp):
+    today = time.strftime("%Y-%m-%d")
+    day = time.strftime("%Y-%m-%d", time.localtime(timestamp))
+    if day == today:
+        return ""
+    return time.strftime("%d/%m ", time.localtime(timestamp))
+
+
+def join_names(names):
+    """Join client names for a short sentence."""
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+CSS = """
+.app-title { font-weight: 700; font-size: 15px; }
+.address { font-family: monospace; font-size: 20px; font-weight: 600; }
+.empty-title { font-size: 16px; font-weight: 600; opacity: 0.65; }
+.meta { font-size: 12px; opacity: 0.65; }
+.status { font-size: 12px; opacity: 0.55; }
+.state-active { color: @success_color; font-weight: 600; }
+.state-idle { opacity: 0.55; }
+.state-error { color: @error_color; font-weight: 600; }
+.history-address { font-family: monospace; font-weight: 600; }
+.history-meta { font-size: 11px; opacity: 0.6; }
+.clear-history { color: @error_color; }
+"""
+
+
+def run_gui():
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    provider = Gtk.CssProvider()
+    css_data = CSS.encode("utf-8")
+    try:
+        provider.load_from_data(css_data)
+    except TypeError:
+        provider.load_from_data(css_data, len(css_data))
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def icon_button(label, icon_name):
+        button = Gtk.Button()
+        content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        content.set_halign(Gtk.Align.CENTER)
+        content.append(Gtk.Image.new_from_icon_name(icon_name))
+        content.append(Gtk.Label(label=label))
+        button.set_child(content)
+        return button
+
+    class VoiceWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title=APP_NAME)
+            self.collapsed_height = 200
+            self.set_default_size(935, self.collapsed_height)
+            self.set_resizable(False)
+
+            self.tracker = HistoryTracker()
+            self.current_ips = ""
+            self.current_ports = ""
+            self.history_count = 0
+            self.row_widgets = {}
+            self._rendered_ids = None
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_margin_top(14)
+            box.set_margin_bottom(14)
+            box.set_margin_start(18)
+            box.set_margin_end(18)
+            self.set_child(box)
+
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            app_title = Gtk.Label(label=APP_NAME)
+            app_title.add_css_class("app-title")
+            app_title.set_halign(Gtk.Align.START)
+            header.append(app_title)
+            header_spacer = Gtk.Box()
+            header_spacer.set_hexpand(True)
+            header.append(header_spacer)
+            self.state_label = Gtk.Label(label="…")
+            self.state_label.add_css_class("state-idle")
+            self.state_label.set_valign(Gtk.Align.CENTER)
+            header.append(self.state_label)
+            box.append(header)
+
+            main_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            main_row.set_hexpand(True)
+            box.append(main_row)
+
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            info.set_hexpand(True)
+            info.set_valign(Gtk.Align.CENTER)
+            main_row.append(info)
+
+            self.big = Gtk.Label(label="…")
+            self.big.set_selectable(False)
+            self.big.set_focusable(False)
+            self.big.set_wrap(True)
+            self.big.set_halign(Gtk.Align.START)
+            self.big.add_css_class("address")
+            info.append(self.big)
+
+            self.sub = Gtk.Label(label="")
+            self.sub.set_wrap(True)
+            self.sub.set_halign(Gtk.Align.START)
+            self.sub.add_css_class("meta")
+            info.append(self.sub)
+
+            main_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main_actions.set_valign(Gtk.Align.CENTER)
+            main_row.append(main_actions)
+
+            self.copy_ip_btn = icon_button("Copy IP", "edit-copy-symbolic")
+            self.copy_ip_btn.set_tooltip_text("Copy the remote IP address")
+            self.copy_ip_btn.connect("clicked", self.on_copy_ip)
+            main_actions.append(self.copy_ip_btn)
+
+            self.copy_port_btn = icon_button("Copy port", "edit-copy-symbolic")
+            self.copy_port_btn.set_tooltip_text("Copy the remote UDP port")
+            self.copy_port_btn.connect("clicked", self.on_copy_port)
+            main_actions.append(self.copy_port_btn)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            actions.set_hexpand(True)
+            box.append(actions)
+
+            self.refresh_btn = icon_button("Refresh", "view-refresh-symbolic")
+            self.refresh_btn.connect("clicked", lambda *_: self.refresh())
+            actions.append(self.refresh_btn)
+
+            actions_spacer = Gtk.Box()
+            actions_spacer.set_hexpand(True)
+            actions.append(actions_spacer)
+
+            self.status = Gtk.Label(label="")
+            self.status.add_css_class("status")
+            self.status.set_halign(Gtk.Align.END)
+            self.status.set_valign(Gtk.Align.CENTER)
+            actions.append(self.status)
+
+            self.history_expander = Gtk.Expander(label="History")
+            self.history_expander.set_expanded(False)
+            self.history_expander.connect("notify::expanded", self.on_history_toggled)
+            box.append(self.history_expander)
+
+            self.history_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=6
+            )
+            self.history_box.set_vexpand(True)
+            self.history_expander.set_child(self.history_box)
+            self.history_expander.set_vexpand(True)
+
+            history_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.history_box.append(history_bar)
+
+            bar_spacer = Gtk.Box()
+            bar_spacer.set_hexpand(True)
+            history_bar.append(bar_spacer)
+
+            self.clear_history_btn = icon_button(
+                "Clear history", "user-trash-symbolic"
+            )
+            self.clear_history_btn.add_css_class("flat")
+            self.clear_history_btn.add_css_class("clear-history")
+            self.clear_history_btn.set_tooltip_text("Delete all recorded connections")
+            self.clear_history_btn.set_sensitive(False)
+            self.clear_history_btn.connect("clicked", self.on_clear_history)
+            history_bar.append(self.clear_history_btn)
+
+            self.history_scrolled = Gtk.ScrolledWindow()
+            self.history_scrolled.set_min_content_height(240)
+            self.history_scrolled.set_vexpand(True)
+            self.history_scrolled.set_policy(
+                Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC
+            )
+            self.history_scrolled.set_has_frame(True)
+            self.history_box.append(self.history_scrolled)
+
+            self.listbox = Gtk.ListBox()
+            self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+            self.listbox.set_show_separators(True)
+            self.history_scrolled.set_child(self.listbox)
+
+            self.refresh()
+            GLib.timeout_add(AUTO_REFRESH_MS, self.auto_refresh)
+            self.connect("close-request", self.on_close)
+
+        def on_close(self, *_):
+            self.tracker.save()
+            return False
+
+        def auto_refresh(self):
+            self.refresh()
+            return True
+
+        def refresh(self):
+            result = detect_voice()
+            now = time.time()
+            connections = result.get("connections") or []
+            self.tracker.update(connections, now)
+            self.update_current_view(result, now)
+            self.update_history_view(now)
+
+        def _set_state(self, text, kind):
+            self.state_label.set_label(text)
+            for css_class in ("state-active", "state-idle", "state-error"):
+                self.state_label.remove_css_class(css_class)
+            self.state_label.add_css_class(f"state-{kind}")
+
+        def _set_headline(self, text, active):
+            self.big.set_label(text)
+            if active:
+                self.big.remove_css_class("empty-title")
+                self.big.add_css_class("address")
+            else:
+                self.big.remove_css_class("address")
+                self.big.add_css_class("empty-title")
+
+        def _set_collapsed_height(self, height):
+            self.collapsed_height = height
+            if not self.history_expander.get_expanded():
+                self.set_size_request(935, height)
+
+        def update_current_view(self, result, now):
+            clock = fmt_clock(now)
+            self.status.set_label(f"Updated at {clock}")
+            connections = result.get("connections") or []
+            new_height = 200 + max(0, len(connections) - 1) * 40
+            if new_height != self.collapsed_height:
+                self._set_collapsed_height(new_height)
+
+            if "connections" in result:
+                self.current_ips = "\n".join(
+                    connection["remote_ip"] for connection in connections
+                )
+                self.current_ports = "\n".join(
+                    connection["remote_port"] for connection in connections
+                )
+                self._set_headline(
+                    "\n".join(connection["address"] for connection in connections),
+                    True,
+                )
+                details = []
+                for connection in connections:
+                    local = format_addr(
+                        connection["local_ip"], connection["local_port"]
+                    )
+                    details.append(
+                        f"{connection.get('client', 'Yapfast')} · UDP · "
+                        f"local {local} · PID {connection['pid']}"
+                    )
+                self.sub.set_label("\n".join(details))
+                self.copy_ip_btn.set_sensitive(True)
+                self.copy_port_btn.set_sensitive(True)
+                self._set_state("● In a call", "active")
+            elif result.get("error") == "no_client":
+                self.current_ips = ""
+                self.current_ports = ""
+                self._set_headline("No client detected", False)
+                self.sub.set_label(
+                    "Start Yapfast, Discord, Vesktop, or another supported client."
+                )
+                self.copy_ip_btn.set_sensitive(False)
+                self.copy_port_btn.set_sensitive(False)
+                self._set_state("Offline", "idle")
+            elif result.get("error") == "no_voice":
+                self.current_ips = ""
+                self.current_ports = ""
+                names = [
+                    client.get("name", "")
+                    for client in result.get("clients", [])
+                    if client.get("name")
+                ]
+                if names:
+                    detail = (
+                        f"{join_names(names)} "
+                        f"{'is' if len(names) == 1 else 'are'} running, but there is "
+                        "no active UDP voice connection."
+                    )
+                else:
+                    detail = "There is no active UDP voice connection."
+                self._set_headline("No voice connection", False)
+                self.sub.set_label(detail)
+                self.copy_ip_btn.set_sensitive(False)
+                self.copy_port_btn.set_sensitive(False)
+                self._set_state("Idle", "idle")
+            else:
+                self.current_ips = ""
+                self.current_ports = ""
+                self._set_headline("Detection error", False)
+                self.sub.set_label(str(result.get("error", "Unknown error")))
+                self.copy_ip_btn.set_sensitive(False)
+                self.copy_port_btn.set_sensitive(False)
+                self._set_state("Error", "error")
+
+        def on_history_toggled(self, expander, _pspec):
+            if expander.get_expanded():
+                self.set_resizable(True)
+                self.set_size_request(935, 620)
+            else:
+                self.set_size_request(935, self.collapsed_height)
+                self.set_resizable(False)
+
+        def _clear_listbox(self):
+            child = self.listbox.get_first_child()
+            while child is not None:
+                next_child = child.get_next_sibling()
+                self.listbox.remove(child)
+                child = next_child
+
+        def update_history_view(self, now):
+            entries = list(reversed(self.tracker.history))
+            self.history_count = len(entries)
+            self.history_expander.set_label(f"History ({len(entries)})")
+            self.clear_history_btn.set_sensitive(bool(entries))
+
+            if not entries:
+                self._clear_listbox()
+                self._rendered_ids = None
+                self.row_widgets = {}
+                empty = Gtk.Label(label="No connections recorded.")
+                empty.add_css_class("meta")
+                empty.set_halign(Gtk.Align.CENTER)
+                empty.set_margin_top(18)
+                empty.set_margin_bottom(18)
+                self.listbox.append(empty)
+                return
+
+            current_ids = [id(entry) for entry in entries]
+            if self._rendered_ids != current_ids:
+                self._clear_listbox()
+                self._rendered_ids = current_ids
+                self.row_widgets = {}
+                for entry in entries:
+                    self.listbox.append(self._make_row(entry))
+
+            for entry in entries:
+                labels = self.row_widgets.get(id(entry))
+                if not labels:
+                    continue
+                _address_label, meta_label, dot = labels
+                active = entry.get("ended") is None
+                start = entry.get("started") or now
+                end = (
+                    now
+                    if active
+                    else (entry.get("ended") or entry.get("last_seen") or start)
+                )
+                duration = fmt_duration(end - start)
+                start_text = f"{fmt_day(start)}{fmt_clock(start)}"
+                client = entry.get("client") or "Yapfast"
+                if active:
+                    end_text = "in progress"
+                    dot.set_visible(True)
+                else:
+                    end_text = f"{fmt_day(end)}{fmt_clock(end)}"
+                    dot.set_visible(False)
+                meta_label.set_label(
+                    f"{client} · {start_text} → {end_text} · {duration}"
+                )
+
+        def _make_row(self, entry):
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            row.set_selectable(False)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.set_margin_start(10)
+            box.set_margin_end(8)
+            row.set_child(box)
+
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            left.set_hexpand(True)
+            left.set_valign(Gtk.Align.CENTER)
+            box.append(left)
+
+            address_label = Gtk.Label(label=entry.get("address", ""))
+            address_label.add_css_class("history-address")
+            address_label.set_halign(Gtk.Align.START)
+            address_label.set_selectable(False)
+            address_label.set_focusable(False)
+            left.append(address_label)
+
+            meta_label = Gtk.Label(label="")
+            meta_label.add_css_class("history-meta")
+            meta_label.set_halign(Gtk.Align.START)
+            left.append(meta_label)
+
+            ip, port = split_addr(entry.get("address", ""))
+
+            right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            right.set_valign(Gtk.Align.CENTER)
+            box.append(right)
+
+            dot = Gtk.Label(label="●")
+            dot.add_css_class("state-active")
+            dot.set_valign(Gtk.Align.CENTER)
+            dot.set_visible(False)
+            dot.set_tooltip_text("Connection in progress")
+            right.append(dot)
+
+            copy_ip = icon_button("IP", "edit-copy-symbolic")
+            copy_ip.add_css_class("flat")
+            copy_ip.set_tooltip_text(f"Copy IP address {ip}")
+            copy_ip.connect("clicked", self.on_copy_history_ip, ip)
+            right.append(copy_ip)
+
+            copy_port = icon_button("Port", "edit-copy-symbolic")
+            copy_port.add_css_class("flat")
+            copy_port.set_tooltip_text(f"Copy port {port}")
+            copy_port.connect("clicked", self.on_copy_history_port, port)
+            right.append(copy_port)
+
+            self.row_widgets[id(entry)] = (address_label, meta_label, dot)
+            return row
+
+        def on_clear_history(self, *_):
+            if not self.tracker.history:
+                return
+            dialog = Gtk.AlertDialog(
+                message="Clear connection history?",
+                detail="All recorded connections will be permanently removed.",
+                buttons=["Cancel", "Clear"],
+                cancel_button=0,
+                default_button=0,
+            )
+            dialog.set_modal(True)
+
+            def on_choice(source, result):
+                try:
+                    choice = source.choose_finish(result)
+                except GLib.Error:
+                    return
+                if choice != 1:
+                    return
+                self.tracker.clear()
+                self.refresh()
+                self._flash_status("History cleared")
+
+            dialog.choose(self, None, on_choice)
+
+        def _flash_status(self, message):
+            self.status.set_label(message)
+            GLib.timeout_add(1500, lambda: (self.refresh(), False)[1])
+
+        def on_copy_ip(self, *_):
+            if not self.current_ips:
+                return
+            self.get_clipboard().set(self.current_ips)
+            self._flash_status("IP address copied")
+
+        def on_copy_port(self, *_):
+            if not self.current_ports:
+                return
+            self.get_clipboard().set(self.current_ports)
+            self._flash_status("Port copied")
+
+        def on_copy_history_ip(self, _button, ip):
+            if not ip:
+                return
+            self.get_clipboard().set(ip)
+            self._flash_status("IP address copied")
+
+        def on_copy_history_port(self, _button, port):
+            if not port:
+                return
+            self.get_clipboard().set(port)
+            self._flash_status("Port copied")
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="io.github.vocip.VocIP")
+
+        def do_activate(self):
+            window = self.get_active_window()
+            if not window:
+                window = VoiceWindow(self)
+            window.present()
+
+    return App().run(None)
+
+
+if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(f"{APP_NAME} {APP_VERSION}")
+        sys.exit(0)
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print(
+            f"""{APP_NAME} {APP_VERSION}
+Monitor voice connections for Yapfast, Discord, and compatible clients.
+
+Usage:
+  vocip            open the window
+  vocip --test     print detected voice connections as JSON
+  vocip --history  print the connection history as JSON
+  vocip --version  print the version
+"""
+        )
+        sys.exit(0)
+    if "--test" in sys.argv:
+        print(json.dumps(detect_voice(), ensure_ascii=False, indent=2))
+        sys.exit(0)
+    if "--history" in sys.argv:
+        print(json.dumps(load_history(), ensure_ascii=False, indent=2))
+        sys.exit(0)
+    sys.exit(run_gui())
