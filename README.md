@@ -39,11 +39,22 @@ ${XDG_DATA_HOME:-~/.local/share}/vocip/history.json
 
 Up to 500 entries are kept. Active connections are tracked while the app is running and resumed on the next launch.
 
+## AppImage
+
+A prebuilt x86_64 AppImage is attached to the [latest release](../../releases/latest). It bundles Python, PyGObject, GTK 4, and `ss`, was built on Ubuntu 22.04, and requires glibc 2.35 or newer. FUSE 2 is needed to run AppImages; alternatively use `--appimage-extract-and-run`.
+
+```sh
+chmod +x VocIP-0.1.0-x86_64.AppImage
+./VocIP-0.1.0-x86_64.AppImage
+```
+
+The AppImage accepts the same CLI flags as `vocip` (`--test`, `--history`, `--version`, `--help`).
+
 ## Requirements
 
 - Linux (Wayland or X11)
 - Python 3 with PyGObject
-- GTK 4.10 or newer (`Gtk.AlertDialog` is used for the clear-history confirmation)
+- GTK 4.6 or newer (`Gtk.AlertDialog` is used on GTK 4.10+; older versions fall back to `Gtk.MessageDialog`)
 - `ss` from `iproute2`
 
 Example packages:
@@ -68,6 +79,7 @@ The script installs:
 
 - `vocip` to `~/.local/bin/vocip`
 - a launcher entry to `~/.local/share/applications/vocip.desktop`
+- an icon to `~/.local/share/icons/hicolor/scalable/apps/vocip.svg`
 
 Make sure `~/.local/bin` is in your `PATH`, then start **VocIP** from your application launcher or run:
 

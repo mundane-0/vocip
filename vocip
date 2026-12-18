@@ -753,30 +753,57 @@ def run_gui():
             self.row_widgets[id(entry)] = (address_label, meta_label, dot)
             return row
 
+        def _apply_clear_history(self):
+            self.tracker.clear()
+            self.refresh()
+            self._flash_status("History cleared")
+
         def on_clear_history(self, *_):
             if not self.tracker.history:
                 return
-            dialog = Gtk.AlertDialog(
-                message="Clear connection history?",
-                detail="All recorded connections will be permanently removed.",
-                buttons=["Cancel", "Clear"],
-                cancel_button=0,
-                default_button=0,
+            if hasattr(Gtk, "AlertDialog"):
+                dialog = Gtk.AlertDialog(
+                    message="Clear connection history?",
+                    detail="All recorded connections will be permanently removed.",
+                    buttons=["Cancel", "Clear"],
+                    cancel_button=0,
+                    default_button=0,
+                )
+                dialog.set_modal(True)
+
+                def on_choice(source, result):
+                    try:
+                        choice = source.choose_finish(result)
+                    except GLib.Error:
+                        return
+                    if choice == 1:
+                        self._apply_clear_history()
+
+                dialog.choose(self, None, on_choice)
+                return
+
+            # GTK < 4.10 fallback (Gtk.AlertDialog was added in 4.10).
+            dialog = Gtk.MessageDialog(
+                transient_for=self,
+                modal=True,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Clear connection history?",
+                secondary_text=(
+                    "All recorded connections will be permanently removed."
+                ),
             )
-            dialog.set_modal(True)
+            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("Clear", Gtk.ResponseType.OK)
+            dialog.set_default_response(Gtk.ResponseType.CANCEL)
 
-            def on_choice(source, result):
-                try:
-                    choice = source.choose_finish(result)
-                except GLib.Error:
-                    return
-                if choice != 1:
-                    return
-                self.tracker.clear()
-                self.refresh()
-                self._flash_status("History cleared")
+            def on_response(source, response_id):
+                source.destroy()
+                if response_id == Gtk.ResponseType.OK:
+                    self._apply_clear_history()
 
-            dialog.choose(self, None, on_choice)
+            dialog.connect("response", on_response)
+            dialog.present()
 
         def _flash_status(self, message):
             self.status.set_label(message)
