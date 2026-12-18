@@ -44,8 +44,8 @@ Up to 500 entries are kept. Active connections are tracked while the app is runn
 A prebuilt x86_64 AppImage is attached to the [latest release](../../releases/latest). It bundles Python, PyGObject, GTK 4, and `ss`, was built on Ubuntu 22.04, and requires glibc 2.35 or newer. FUSE 2 is needed to run AppImages; alternatively use `--appimage-extract-and-run`.
 
 ```sh
-chmod +x VocIP-0.1.0-x86_64.AppImage
-./VocIP-0.1.0-x86_64.AppImage
+chmod +x VocIP-0.1.1-x86_64.AppImage
+./VocIP-0.1.1-x86_64.AppImage
 ```
 
 The AppImage accepts the same CLI flags as `vocip` (`--test`, `--history`, `--version`, `--help`).
